@@ -191,6 +191,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%}
           <span style="color:var(--mut);font-size:9px">Hz</span>
           <button id="dispToggle" title="Affichage : vert / Praat (gris, dB) / Magma" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:8px;cursor:pointer">Vert</button>
           <button id="scaleToggle" title="Basculer linéaire/logarithmique" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:9px;cursor:pointer">Lin</button>
+          <button id="cqtToggle" title="Spectrogramme CQT (Q constant, 24 bins/octave) — combinable avec Vert / Magma / Praat" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:8px;cursor:pointer">CQT</button>
         </div>
       </div>
       <div class="row" id="rowPraat" style="display:none">
@@ -249,6 +250,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%}
 <script>
 const FFTN = 4096, NCOLS = 600;
 let MFREQ = 8000;  // fréquence max du spectrogramme — change selon le mode
+let cqtOn = false; // true = le spectrogramme affiché est une CQT (voir computeCqt)
 
 let actx, abuf, src, dur=0, speed=1, offset=0, t0=0;
 
@@ -434,7 +436,12 @@ async function analyze(job){
   }
   if(job!==busy) return setOv(false);
 
-  spec={out,cols,maxBin,gMax,sumW,W};
+  spec={out,cols,maxBin,gMax,sumW,W,vs,ve};
+  if(cqtOn){
+    setOv(true,'CQT…',95);
+    await tick(0);
+    if(!(await computeCqt(spec,data,sr,vs,ve,job))) return setOv(false);
+  }
   try{
     drawSpec(W,H);
     if(multiPitch || pitchAlgo==='multi'){
@@ -546,6 +553,96 @@ function gaussWin(N, sr, msEff){
 // de longueurs différentes (gain cohérent).
 function sumWindow(w){ let s=0; for(let i=0;i<w.length;i++) s+=w[i]; return s||1; }
 
+// ── CQT (transformée à Q constant) ────────────────────────────────────────
+// Noyau creux (Brown & Puckette) : une FFT de CQT_N points par colonne, puis,
+// pour chaque note, un produit scalaire avec son noyau spectral précalculé.
+// Chaque note a une fenêtre de Hann de longueur Q·sr/fk (Q constant) : longue
+// dans les graves, courte dans les aigus. La longueur est plafonnée à CQT_N :
+// sous ≈ 92 Hz (à 44,1 kHz) le Q diminue donc un peu (graves moins résolus).
+// La CQT est stockée à part (spec.cqt) : spec.out (FFT linéaire) reste intact,
+// car la détection de pitch, d'accords et de formants s'appuie dessus.
+const CQT_N = 16384, CQT_BPO = 24;
+let cqtKernel = null;   // cache du noyau, valable tant que sr / fmin / fmax ne changent pas
+function cqtGetKernel(sr, fmin, fmax){
+  const key = sr+'|'+fmin+'|'+fmax;
+  if(cqtKernel && cqtKernel.key===key) return cqtKernel;
+  const B = CQT_BPO, N = CQT_N;
+  const fTop = Math.min(fmax, sr*0.45);
+  const nb = Math.max(1, Math.floor(Math.log2(fTop/fmin)*B + 1e-9) + 1);
+  const Q = 1/(Math.pow(2,1/B)-1);
+  const idx=[], kre=[], kim=[], norm=new Float32Array(nb);
+  const re=new Float32Array(N), im=new Float32Array(N);
+  for(let k=0;k<nb;k++){
+    const fk = fmin*Math.pow(2,k/B);
+    let Nk = Math.round(Q*sr/fk);
+    if(Nk>N) Nk=N;
+    if(Nk<8) Nk=8;
+    const s = (N-Nk)>>1;                 // fenêtre centrée dans la trame
+    re.fill(0); im.fill(0);
+    let sw=0;
+    for(let n=0;n<Nk;n++){
+      const w = 0.5*(1-Math.cos(2*Math.PI*n/(Nk-1)));
+      const ph = 2*Math.PI*fk*n/sr;
+      sw += w;
+      re[s+n] = w*Math.cos(ph);
+      im[s+n] = w*Math.sin(ph);
+    }
+    fftInPlace(re, im);
+    let mx=0;
+    for(let j=0;j<N/2;j++){ const a=Math.hypot(re[j],im[j]); if(a>mx) mx=a; }
+    const thr = mx*0.002;                // ≈ −54 dB : on ignore les lobes négligeables
+    const ii=[], rr=[], mm=[];
+    for(let j=0;j<N/2;j++){
+      if(Math.hypot(re[j],im[j])>thr){ ii.push(j); rr.push(re[j]/N); mm.push(-im[j]/N); }   // conj(B)/N
+    }
+    idx.push(Int32Array.from(ii)); kre.push(Float32Array.from(rr)); kim.push(Float32Array.from(mm));
+    // même échelle qu'une FFT de Hann à FFTN points (amplitude A → A·FFTN/4),
+    // pour que le mode Magma « Abs » garde sa calibration
+    norm[k] = (FFTN/2)/sw;
+  }
+  return cqtKernel = {key, nb, fmin, bpo:B, idx, kre, kim, norm};
+}
+
+// Calcule la CQT de la vue [vs, ve] (en échantillons) et la range dans sp.cqt.
+// Chaque colonne est centrée sur son instant (pas de décalage aux bords).
+// Retourne false si l'analyse a été annulée entre-temps.
+async function computeCqt(sp, data, sr, vs, ve, job){
+  const K = cqtGetKernel(sr, FMIN_LOG, MFREQ);
+  const nb = K.nb, cols = sp.cols, N = CQT_N, total = data.length;
+  const out = new Float32Array(cols*nb);
+  const re = new Float32Array(N), im = new Float32Array(N);
+  let gMax = 0;
+  const STEP = 6;
+  for(let ci=0; ci<cols; ci+=STEP){
+    if(job!==busy) return false;
+    const end = Math.min(ci+STEP, cols);
+    for(let c=ci;c<end;c++){
+      const start = Math.round(vs + (c+0.5)/cols*(ve-vs) - N/2);
+      for(let i=0;i<N;i++){ const p=start+i; re[i] = (p>=0 && p<total) ? data[p] : 0; }
+      im.fill(0);
+      fftInPlace(re, im);
+      const off = c*nb;
+      for(let k=0;k<nb;k++){
+        const ii=K.idx[k], kr=K.kre[k], ki=K.kim[k];
+        let cr=0, cim=0;
+        for(let q=0;q<ii.length;q++){
+          const j=ii[q];
+          cr  += re[j]*kr[q] - im[j]*ki[q];
+          cim += re[j]*ki[q] + im[j]*kr[q];
+        }
+        const m = Math.sqrt(cr*cr + cim*cim) * K.norm[k];
+        out[off+k] = m;
+        if(m>gMax) gMax=m;
+      }
+    }
+    setOv(true,'CQT…', 95 + Math.round(ci/cols*4));
+    await new Promise(r=>requestAnimationFrame(r));
+  }
+  if(job!==busy) return false;
+  sp.cqt = {out, cols, nb, fmin:K.fmin, bpo:K.bpo, gMax};
+  return true;
+}
+
 // ── DRAW ──────────────────────────────────────────────────────────────────
 // Conversion Hz ↔ position Y selon l'échelle (linéaire ou log)
 let FMIN_LOG = 80;   // borne basse de l'échelle log (Hz) — dynamique en mode musique
@@ -615,8 +712,36 @@ function praatRefGlobal(){
 
 const LN_TO_DB = 8.685889638065035;   // 20/ln(10)
 
+// Référence « Vue » pour le rendu Praat appliqué à la CQT (mêmes règles que
+// praatRefLocal : maximum après pré-accentuation).
+function praatRefCqt(cq){
+  const g = new Float32Array(cq.nb);
+  for(let k=0;k<cq.nb;k++) g[k] = Math.pow(10, preemphDb(cq.fmin*Math.pow(2,k/cq.bpo))/20);
+  let m=0;
+  for(let c=0;c<cq.cols;c++){
+    const off=c*cq.nb;
+    for(let k=0;k<cq.nb;k++){ const v=cq.out[off+k]*g[k]; if(v>m) m=v; }
+  }
+  return m;
+}
+
 function drawSpec(W,H){
-  const {out,cols,maxBin,gMax}=spec;
+  // Mode CQT : on lit spec.cqt (bins log) au lieu de la FFT linéaire
+  const cq = (cqtOn && spec.cqt) ? spec.cqt : null;
+  const cols = spec.cols;
+  const out = cq ? cq.out : spec.out;
+  const maxBin = cq ? cq.nb : spec.maxBin;
+  const gMax = cq ? cq.gMax : spec.gMax;
+  // Position (flottante) dans les bins CQT pour chaque ligne de pixels ; -1 = hors bande
+  let kfRow=null;
+  if(cq){
+    kfRow = new Float32Array(H);
+    for(let y=0;y<H;y++){
+      const hz = yToHz(y,H);
+      const kf = hz>0 ? Math.log2(hz/cq.fmin)*cq.bpo : -1;
+      kfRow[y] = (kf<-0.5 || kf>cq.nb-0.5) ? -1 : Math.max(0, Math.min(cq.nb-1, kf));
+    }
+  }
   const ctx=sc.getContext('2d'), img=ctx.createImageData(W,H), px=img.data;
   const praat = dispMode==='praat';
   const magma = dispMode==='magma';
@@ -626,19 +751,29 @@ function drawSpec(W,H){
   if(praat){
     gainY = new Float32Array(H);
     for(let y=0;y<H;y++) gainY[y] = Math.pow(10, preemphDb(yToHz(y,H))/20);
-    ref = (praatLocalRef ? praatRefLocal() : praatRefGlobal()) || 1;
+    ref = (cq ? praatRefCqt(cq) : (praatLocalRef ? praatRefLocal() : praatRefGlobal())) || 1;
     invDyn = 1/Math.max(1, praatDyn);
   }
   const logGMax = magma ? Math.log1p(gMax||1)||1 : 1;
   for(let x=0;x<W;x++){
     const ci=Math.min(Math.floor(x/W*cols),cols-1), off=ci*maxBin;
     for(let y=0;y<H;y++){
-      const hz = yToHz(y, H);
-      const binF = hz/MFREQ*maxBin;          // bin flottant
-      const b0 = Math.floor(binF);
-      const b1 = Math.min(b0+1, maxBin-1);
-      const t  = binF - b0;                  // fraction pour interpolation
-      const val = (out[off+b0]||0)*(1-t) + (out[off+b1]||0)*t;
+      let val;
+      if(cq){
+        const kc = kfRow[y];
+        if(kc<0) val = 0;
+        else {
+          const k0 = Math.floor(kc), k1 = Math.min(k0+1, maxBin-1), t = kc-k0;
+          val = out[off+k0]*(1-t) + out[off+k1]*t;
+        }
+      } else {
+        const hz = yToHz(y, H);
+        const binF = hz/MFREQ*maxBin;          // bin flottant
+        const b0 = Math.floor(binF);
+        const b1 = Math.min(b0+1, maxBin-1);
+        const t  = binF - b0;                  // fraction pour interpolation
+        val = (out[off+b0]||0)*(1-t) + (out[off+b1]||0)*t;
+      }
       let r,g,b;
       if(praat){
         const db = LN_TO_DB * Math.log(val*gainY[y]/ref + 1e-12);
@@ -3126,6 +3261,24 @@ $('dispToggle').addEventListener('click', async()=>{
   setDispMode(next);
   if(needsReanalyze) await applyScaleOrPitch();   // fenêtre d'analyse change → ré-analyse
   else redrawSpecOnly();                          // vert ↔ magma : même fenêtre, redraw seul
+});
+// ── CQT : bouton indépendant des modes Vert / Magma / Praat ───────────────
+function setCqt(on){
+  cqtOn = on;
+  const btn = $('cqtToggle');
+  btn.style.borderColor = on ? 'var(--acc)' : 'var(--bdr)';
+  btn.style.color       = on ? 'var(--acc)' : 'var(--mut)';
+}
+$('cqtToggle').addEventListener('click', async()=>{
+  setCqt(!cqtOn);
+  if(!abuf || !drawn || !spec) return;
+  if(cqtOn && !spec.cqt){                 // CQT seule : pas besoin de refaire FFT ni détections
+    setOv(true,'CQT…',50);
+    await tick(30);
+    await computeCqt(spec, monoMix(abuf), abuf.sampleRate, spec.vs, spec.ve, busy);
+    setOv(false);
+  }
+  redrawSpecOnly();
 });
 $('refToggle').addEventListener('click', ()=>{ setPraatRef(!praatLocalRef); redrawSpecOnly(); });
 $('magmaCalibToggle').addEventListener('click', ()=>{ setMagmaCalib(magmaCalib==='rel' ? 'abs' : 'rel'); redrawSpecOnly(); });
