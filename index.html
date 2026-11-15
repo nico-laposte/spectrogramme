@@ -191,7 +191,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%}
           <span style="color:var(--mut);font-size:9px">Hz</span>
           <button id="dispToggle" title="Affichage : vert / Praat (gris, dB) / Magma" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:8px;cursor:pointer">Vert</button>
           <button id="scaleToggle" title="Basculer linéaire/logarithmique" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:9px;cursor:pointer">Lin</button>
-          <button id="cqtToggle" title="Spectrogramme CQT (Q constant, 24 bins/octave) — combinable avec Vert / Magma / Praat" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:8px;cursor:pointer">CQT</button>
+          <button id="specModeToggle" title="Type de spectrogramme : FFT / CQT (Q constant, 24 bins/octave) / Réal (réalloué) — combinable avec Vert / Magma / Praat" style="flex:0 0 auto;width:28px;height:28px;border-radius:50%;border:1px solid var(--bdr);background:var(--surf);color:var(--mut);font-size:8px;cursor:pointer">FFT</button>
         </div>
       </div>
       <div class="row" id="rowPraat" style="display:none">
@@ -251,6 +251,7 @@ canvas{position:absolute;inset:0;width:100%;height:100%}
 const FFTN = 4096, NCOLS = 600;
 let MFREQ = 8000;  // fréquence max du spectrogramme — change selon le mode
 let cqtOn = false; // true = le spectrogramme affiché est une CQT (voir computeCqt)
+let realOn = false; // true = le spectrogramme affiché est réalloué (voir computeReal) ; exclusif avec cqtOn
 
 let actx, abuf, src, dur=0, speed=1, offset=0, t0=0;
 
@@ -441,6 +442,11 @@ async function analyze(job){
     setOv(true,'CQT…',95);
     await tick(0);
     if(!(await computeCqt(spec,data,sr,vs,ve,job))) return setOv(false);
+  }
+  if(realOn){
+    setOv(true,'Réalloué…',95);
+    await tick(0);
+    if(!(await computeReal(spec,data,sr,vs,ve,job))) return setOv(false);
   }
   try{
     drawSpec(W,H);
@@ -643,6 +649,104 @@ async function computeCqt(sp, data, sr, vs, ve, job){
   return true;
 }
 
+// ── SPECTROGRAMME RÉALLOUÉ ────────────────────────────────────────────────
+// Trois FFT par colonne (Hann FFTN pts) : X_h (fenêtre h), X_Th (fenêtre
+// pondérée par le temps, centrée) et X_Dh (dérivée de h). Pour chaque bin :
+//   t̂ = t_centre + Re(X_Th·conj(X_h)/|X_h|²)        (secondes)
+//   f̂ = f_bin − Im(X_Dh·conj(X_h)/|X_h|²)/2π         (Hz)
+// On mémorise les points (x en fraction de la vue, f̂, |X_h|) ; la projection
+// sur les pixels se fait au dessin (buildRealImage), donc un changement de
+// palette, d'échelle Lin/Log ou de taille ne demande aucun recalcul.
+let realWins = null;   // fenêtres h, Th, Dh (cache : elles ne dépendent que de sr)
+function realGetWins(sr){
+  if(realWins && realWins.sr===sr) return realWins;
+  const N=FFTN, c0=(N-1)/2;
+  const h=new Float32Array(N), th=new Float32Array(N), dh=new Float32Array(N);
+  for(let n=0;n<N;n++){
+    const a=2*Math.PI*n/(N-1);
+    h[n]  = 0.5*(1-Math.cos(a));
+    th[n] = (n-c0)/sr * h[n];                                  // secondes
+    dh[n] = 0.5*Math.sin(a)*2*Math.PI/(N-1) * sr;              // d/dt, en s⁻¹
+  }
+  return realWins={sr,h,th,dh};
+}
+async function computeReal(sp, data, sr, vs, ve, job){
+  const N=FFTN, c0=(N-1)/2, cols=sp.cols, total=data.length;
+  const W3=realGetWins(sr);
+  const kMax = Math.min(N/2-1, sp.maxBin + 8);   // petite marge : des bins au-dessus de ymax peuvent migrer dans la bande
+  const nPts = cols*kMax;
+  const xf=new Float32Array(nPts), ff=new Float32Array(nPts), mm=new Float32Array(nPts);
+  const r1=new Float32Array(N), i1=new Float32Array(N);
+  const r2=new Float32Array(N), i2=new Float32Array(N);
+  const r3=new Float32Array(N), i3=new Float32Array(N);
+  const df = sr/N, span = Math.max(1, ve-vs);
+  let gm=0;
+  const STEP=6;
+  for(let ci=0; ci<cols; ci+=STEP){
+    if(job!==busy) return false;
+    const end=Math.min(ci+STEP, cols);
+    for(let c=ci;c<end;c++){
+      const center = vs + (c+0.5)/cols*(ve-vs);
+      const start  = Math.round(center - c0);
+      for(let n=0;n<N;n++){
+        const p=start+n, v=(p>=0&&p<total)?data[p]:0;
+        r1[n]=v*W3.h[n]; r2[n]=v*W3.th[n]; r3[n]=v*W3.dh[n];
+      }
+      i1.fill(0); i2.fill(0); i3.fill(0);
+      fftInPlace(r1,i1); fftInPlace(r2,i2); fftInPlace(r3,i3);
+      const tc = start + c0;                       // centre réel de la trame (échantillons)
+      const off=c*kMax;
+      for(let k=1;k<kMax;k++){
+        const a=r1[k], b=i1[k], m2=a*a+b*b;
+        const idx=off+k;
+        const m=Math.sqrt(m2);
+        mm[idx]=m;
+        if(m2<1e-20){ ff[idx]=-1; xf[idx]=0; continue; }
+        // X·conj(X_h)/|X_h|² = (Re,Im) du rapport
+        const tr = (r2[k]*a + i2[k]*b)/m2;                          // Re(X_Th·conj(X_h))/|X_h|²
+        const fi = (i3[k]*a - r3[k]*b)/m2;                          // Im(X_Dh·conj(X_h))/|X_h|²
+        const tHat = tc + tr*sr;                                    // échantillons
+        xf[idx] = (tHat - vs)/span;
+        ff[idx] = k*df - fi/(2*Math.PI);
+        if(m>gm) gm=m;
+      }
+    }
+    setOv(true,'Réalloué…', 95 + Math.round(ci/cols*4));
+    await new Promise(r=>requestAnimationFrame(r));
+  }
+  if(job!==busy) return false;
+  sp.real = {xf, ff, mm, kMax, cols, gm};
+  return true;
+}
+// Projette les points réalloués sur la grille de pixels (répartition bilinéaire
+// sur 4 pixels pour éviter les stries). Seuil : −60 dB sous le maximum.
+function buildRealImage(W,H){
+  const R=spec.real, img=new Float32Array(W*H);
+  const thr = R.gm*1e-3, wgt = W/R.cols, n=R.xf.length;
+  const fLo = logScale ? FMIN_LOG : 0;
+  let mx=0;
+  for(let i=0;i<n;i++){
+    const m=R.mm[i];
+    if(m<thr) continue;
+    const f=R.ff[i];
+    if(!(f>=fLo && f<=MFREQ)) continue;
+    const u=R.xf[i]*W-0.5, v=hzToY(f,H)-0.5;
+    if(u<-1||u>W||v<-1||v>H) continue;
+    const x0=Math.floor(u), y0=Math.floor(v), fx=u-x0, fy=v-y0, w=m*wgt;
+    for(let dy=0;dy<2;dy++){
+      const y=y0+dy; if(y<0||y>=H) continue;
+      const wy=dy?fy:1-fy;
+      for(let dx=0;dx<2;dx++){
+        const x=x0+dx; if(x<0||x>=W) continue;
+        const p=y*W+x;
+        img[p]+=w*wy*(dx?fx:1-fx);
+        if(img[p]>mx) mx=img[p];
+      }
+    }
+  }
+  return {img, mx};
+}
+
 // ── DRAW ──────────────────────────────────────────────────────────────────
 // Conversion Hz ↔ position Y selon l'échelle (linéaire ou log)
 let FMIN_LOG = 80;   // borne basse de l'échelle log (Hz) — dynamique en mode musique
@@ -731,7 +835,9 @@ function drawSpec(W,H){
   const cols = spec.cols;
   const out = cq ? cq.out : spec.out;
   const maxBin = cq ? cq.nb : spec.maxBin;
-  const gMax = cq ? cq.gMax : spec.gMax;
+  // Mode Réal : image déjà projetée sur les pixels (pas de grille FFT/CQT à lire)
+  const rl = (!cq && realOn && spec.real) ? buildRealImage(W,H) : null;
+  const gMax = rl ? rl.mx : (cq ? cq.gMax : spec.gMax);
   // Position (flottante) dans les bins CQT pour chaque ligne de pixels ; -1 = hors bande
   let kfRow=null;
   if(cq){
@@ -751,7 +857,9 @@ function drawSpec(W,H){
   if(praat){
     gainY = new Float32Array(H);
     for(let y=0;y<H;y++) gainY[y] = Math.pow(10, preemphDb(yToHz(y,H))/20);
-    ref = (cq ? praatRefCqt(cq) : (praatLocalRef ? praatRefLocal() : praatRefGlobal())) || 1;
+    if(rl){ ref=0; for(let y=0;y<H;y++) for(let x=0;x<W;x++){ const v=rl.img[y*W+x]*gainY[y]; if(v>ref) ref=v; } }
+    else ref = (cq ? praatRefCqt(cq) : (praatLocalRef ? praatRefLocal() : praatRefGlobal()));
+    ref = ref || 1;
     invDyn = 1/Math.max(1, praatDyn);
   }
   const logGMax = magma ? Math.log1p(gMax||1)||1 : 1;
@@ -759,7 +867,9 @@ function drawSpec(W,H){
     const ci=Math.min(Math.floor(x/W*cols),cols-1), off=ci*maxBin;
     for(let y=0;y<H;y++){
       let val;
-      if(cq){
+      if(rl){
+        val = rl.img[y*W+x];
+      } else if(cq){
         const kc = kfRow[y];
         if(kc<0) val = 0;
         else {
@@ -3262,20 +3372,27 @@ $('dispToggle').addEventListener('click', async()=>{
   if(needsReanalyze) await applyScaleOrPitch();   // fenêtre d'analyse change → ré-analyse
   else redrawSpecOnly();                          // vert ↔ magma : même fenêtre, redraw seul
 });
-// ── CQT : bouton indépendant des modes Vert / Magma / Praat ───────────────
-function setCqt(on){
-  cqtOn = on;
-  const btn = $('cqtToggle');
-  btn.style.borderColor = on ? 'var(--acc)' : 'var(--bdr)';
-  btn.style.color       = on ? 'var(--acc)' : 'var(--mut)';
+// ── TYPE DE SPECTROGRAMME : FFT → CQT → Réal (états exclusifs) ─────────────
+// Indépendant des palettes Vert / Magma / Praat.
+function setSpecType(type){
+  cqtOn  = type==='cqt';
+  realOn = type==='real';
+  const btn = $('specModeToggle');
+  btn.textContent = {fft:'FFT', cqt:'CQT', real:'Réal'}[type];
+  btn.style.borderColor = type==='fft' ? 'var(--bdr)' : 'var(--acc)';
+  btn.style.color       = type==='fft' ? 'var(--mut)' : 'var(--acc)';
 }
-$('cqtToggle').addEventListener('click', async()=>{
-  setCqt(!cqtOn);
+$('specModeToggle').addEventListener('click', async()=>{
+  const next = cqtOn ? 'real' : realOn ? 'fft' : 'cqt';
+  setSpecType(next);
   if(!abuf || !drawn || !spec) return;
-  if(cqtOn && !spec.cqt){                 // CQT seule : pas besoin de refaire FFT ni détections
-    setOv(true,'CQT…',50);
+  // Calcul du seul type demandé (pas de refonte des FFT ni des détections)
+  const need = (cqtOn && !spec.cqt) ? ['CQT…', computeCqt]
+             : (realOn && !spec.real) ? ['Réalloué…', computeReal] : null;
+  if(need){
+    setOv(true, need[0], 50);
     await tick(30);
-    await computeCqt(spec, monoMix(abuf), abuf.sampleRate, spec.vs, spec.ve, busy);
+    await need[1](spec, monoMix(abuf), abuf.sampleRate, spec.vs, spec.ve, busy);
     setOv(false);
   }
   redrawSpecOnly();
